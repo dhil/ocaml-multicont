@@ -10,7 +10,7 @@ tags: ["multi-shot continuations" "effect handlers"]
 homepage: "https://github.com/dhil/ocaml-multicont"
 bug-reports: "https://github.com/dhil/ocaml-multicont/issues"
 depends: [
-  "ocaml" {>= "5.0.0"}
+  "ocaml" {>= "5.2.0"}
   "dune" {>= "3.14"}
   "dune-configurator" {>= "3.14"}
   "odoc" {with-doc}

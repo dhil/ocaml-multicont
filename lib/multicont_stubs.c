@@ -18,21 +18,11 @@
 #include "fiber_primitives.h" // provides [MULTICONT_NEXT_FIBER_ID]
                               // generator.
 
-// NOTE(dhil): The representation of continuations was changed in
-// OCaml 5.2. In OCaml 5.2+ a continuation is a pair of stack segments
-// (first_segment, last_segment) which together forms the complete
-// stack chain from effect invocation site to handle site. Here,
-// first_segment is the segment where the effect was initially
-// performed and last_segment is segment that had the appropriate
-// handler installed.
-//
-// Prior to OCaml 5.2 the continuation was simply a pointer to
-// previous stack segment that performed or reperformed the effect.
-#if OCAML_VERSION_MAJOR >= 5 && OCAML_VERSION_MINOR > 1
-#define MULTICONT52 1
-#else
-#define MULTICONT52 0
-#endif
+// Before 5.2, continuations store the head of a NULL-terminated stack chain.
+// OCaml 5.2 through 5.5 also store the tail in a second field.
+// In 5.6, continuations store only the tail, whose parent is the head.
+#define MULTICONT_TWO_FIELDS (OCAML_VERSION >= 50200 && OCAML_VERSION < 50600)
+#define MULTICONT_CIRCULAR (OCAML_VERSION >= 50600)
 
 CAMLprim value multicont_promote(value k) {
   CAMLparam1(k);
@@ -40,7 +30,7 @@ CAMLprim value multicont_promote(value k) {
 
   value null_stk = Val_ptr(NULL);
 
-#if MULTICONT52
+#if MULTICONT_TWO_FIELDS
   r = caml_alloc_2(Cont_tag, null_stk, null_stk);
 #else
   r = caml_alloc_1(Cont_tag, null_stk);
@@ -48,16 +38,25 @@ CAMLprim value multicont_promote(value k) {
 
   // Move the stack from [k] to [r]
   {
+    struct stack_info *stack = Ptr_val(caml_continuation_use(k));
     // Prevent the GC from running between [caml_continuation_use] and
     // [caml_continuation_replace]
     CAMLnoalloc;
-    caml_continuation_replace(r, Ptr_val(caml_continuation_use(k)));
-#if MULTICONT52
+    caml_continuation_replace(r, stack);
+#if MULTICONT_TWO_FIELDS
     caml_modify(&Field(r, 1), Field(k, 1));
 #endif
   }
 
   CAMLreturn(r);
+}
+
+static void free_stack_chain(struct stack_info *stack) {
+  while (stack != NULL) {
+    struct stack_info *next = Stack_parent(stack);
+    caml_free_stack(stack);
+    stack = next;
+  }
 }
 
 CAMLprim value multicont_clone_continuation(value k) {
@@ -70,28 +69,29 @@ CAMLprim value multicont_clone_continuation(value k) {
   struct stack_info *source,    // original stack segment pointed to by [k]
                     *current,   // iterator; points to the current stack segment
                     *clone,     // clone of [current]
-                    *result;    // clone of [source]
+                    *result = NULL; // head of the cloned stack chain
   struct stack_info **link = &result;
-#if MULTICONT52
-  struct stack_info *last_segment; // the last segment of the stack chain
-#endif
 
   // Allocate an OCaml object with the continuation tag
-#if MULTICONT52
+#if MULTICONT_TWO_FIELDS
   kclone = caml_alloc_2(Cont_tag, null_stk, null_stk);
 #else
   kclone = caml_alloc_1(Cont_tag, null_stk);
 #endif
+  source = Ptr_val(caml_continuation_use(k));
   {
     // Prevent the GC from running between the use of
     // [caml_continuation_use] and [caml_continuation_replace]
     CAMLnoalloc;
 
-    // Retrieve the stack pointed to by the continuation [k]
-    source = current = Ptr_val(caml_continuation_use(k));
+#if MULTICONT_CIRCULAR
+    current = Stack_parent(source);
+    struct stack_info *end = current;
+#else
+    current = source;
+    struct stack_info *end = NULL;
+#endif
 
-    // NOTE: We know now that [current] is non-null, as otherwise
-    // [caml_continuation_use] would have raised an exception.
     // Copy each stack segment in the chain
     do {
       space_used = Stack_high(current) - (value*)current->sp;
@@ -109,8 +109,11 @@ CAMLprim value multicont_clone_continuation(value k) {
                                      Stack_handle_exception(current),
                                      Stack_handle_effect(current),
                                      fiber_id);
-      // Check whether allocation failed
-      if (!clone) caml_raise_out_of_memory();
+      if (!clone) {
+        caml_continuation_replace(k, source);
+        free_stack_chain(result);
+        goto out_of_memory;
+      }
 
       // Copy the contents of [current] onto [clone]
       memcpy(Stack_high(clone) - space_used,
@@ -127,38 +130,38 @@ CAMLprim value multicont_clone_continuation(value k) {
       clone->sp = Stack_high(clone) - space_used;
 
       // Prepare to handle the next stack segment
-#if MULTICONT52
-      last_segment = clone;
-#endif
       *link = clone;
       link = &Stack_parent(clone);
       current = Stack_parent(current);
-    } while (current != NULL);
+    } while (current != end);
 
-#if MULTICONT52
-    caml_modify(&Field(kclone, 1), Val_ptr(last_segment));
+#if MULTICONT_TWO_FIELDS
+    caml_modify(&Field(kclone, 1), Val_ptr(clone));
 #endif
 
-    // Reattach the [source] stack to [k] (necessary as
-    // [caml_continuation_use] deattaches it) and attach [result] to
-    // [kclone]
     caml_continuation_replace(k, source);
+#if MULTICONT_CIRCULAR
+    *link = result;
+    caml_continuation_replace(kclone, clone);
+#else
     caml_continuation_replace(kclone, result);
+#endif
   }
 
   CAMLreturn(kclone);
+
+out_of_memory:
+  caml_raise_out_of_memory();
 }
 
 CAMLprim value multicont_drop_continuation(value k) {
   CAMLparam1(k);
-  struct stack_info *current,
-                    *next = Ptr_val(caml_continuation_use(k));
-  while (next != NULL) {
-    current = next;
-    next = Stack_parent(current);
-    caml_free_stack(current);
-  }
+  struct stack_info *stack = Ptr_val(caml_continuation_use(k));
+#if MULTICONT_CIRCULAR
+  struct stack_info *head = Stack_parent(stack);
+  Stack_parent(stack) = NULL;
+  stack = head;
+#endif
+  free_stack_chain(stack);
   CAMLreturn(Val_unit);
 }
-
-#undef MULTICONT52
