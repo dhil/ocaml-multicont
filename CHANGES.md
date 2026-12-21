@@ -1,4 +1,13 @@
-# Multicont version 1.0.3 (latest)
+# Multicont version 1.0.4 (latest)
+
+This release supports the circular continuation representation introduced
+in OCaml 5.6. Promotion, cloning, and dropping use the layout expected by
+the compiler. If stack allocation fails while cloning, Multicont restores
+the original continuation and frees the partially copied stack.
+
+The minimum supported compiler version is now OCaml 5.2.
+
+# Multicont version 1.0.3
 
 This release restores compatibility with macOS (14.4.1) when using
 clang 15 or greater.
