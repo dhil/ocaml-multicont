@@ -1,4 +1,4 @@
-(lang dune 3.14)
+(lang dune 3.18)
 (using mode_specific_stubs 0.1)
 
 (name multicont)
@@ -21,8 +21,9 @@
  (description "This library provides facilities for programming with multi-shot continuations in OCaml")
  (depends (ocaml (>= 5.2.0))
            dune
-          (dune-configurator (>= 3.14)))
+          (dune-configurator (>= 3.18)))
  (tags
-  ("multi-shot continuations" "effect handlers")))
+  ("multi-shot continuations" "effect handlers"))
+ (maintenance_intent "(latest)"))
 
 ; See the complete stanza docs at https://dune.readthedocs.io/en/stable/dune-files.html#dune-project
